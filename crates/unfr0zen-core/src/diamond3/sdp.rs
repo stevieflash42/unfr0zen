@@ -80,6 +80,10 @@ pub fn read_word_and_hab(dev: &mut impl Hid, address: u32) -> Result<(u32, Optio
 
 /// Bytes one READ_REGISTER asks for; the ROM answers each in 64-byte report 4s.
 const READ_CHUNK: usize = 1024;
+/// Reads that may time out in a row before a chunk counts as cut short.
+const READ_QUIET_LIMIT: usize = 4;
+/// Times a chunk is asked for before the read fails.
+const READ_ATTEMPTS: usize = 5;
 
 /// Reads `len` bytes of memory, a chunk per command.
 pub fn read_memory(dev: &mut impl Hid, address: u32, len: usize) -> Result<Vec<u8>> {
@@ -87,30 +91,51 @@ pub fn read_memory(dev: &mut impl Hid, address: u32, len: usize) -> Result<Vec<u
     for start in (0..len).step_by(READ_CHUNK) {
         let count = READ_CHUNK.min(len - start);
         let at = address + start as u32;
-        command(dev, READ_REGISTER, at, count as u32)?;
-        let (mut got, mut quiet) = (0, 0);
-        while got < count {
-            let reply = dev.read(1000)?;
-            match reply.first() {
-                Some(&REPORT_STATUS) => {
-                    let take = (count - got).min(reply.len() - 1);
-                    data.extend_from_slice(&reply[1..1 + take]);
-                    got += take;
-                    quiet = 0;
-                }
-                Some(&REPORT_HAB) => {}
-                _ => {
-                    quiet += 1;
-                    if quiet >= 4 {
-                        return Err(Error::Timeout(format!(
-                            "Memory read at {at:#x} stopped after {got} of {count} bytes"
-                        )));
-                    }
+        let chunk = read_chunk_with_retries(dev, at, count)?;
+        data.extend_from_slice(&chunk);
+    }
+    Ok(data)
+}
+
+/// The host can lose reports the ROM sent. Which ones is unknown, so a chunk
+/// cut short is dropped whole and asked for again.
+fn read_chunk_with_retries(dev: &mut impl Hid, at: u32, count: usize) -> Result<Vec<u8>> {
+    let mut attempt = 1;
+    loop {
+        match read_chunk(dev, at, count) {
+            Err(Error::Timeout(message)) if attempt < READ_ATTEMPTS => {
+                log::warn!("{message}; asking again ({attempt} of {} retries)", READ_ATTEMPTS - 1);
+                drain(dev, 50);
+                attempt += 1;
+            }
+            outcome => return outcome,
+        }
+    }
+}
+
+fn read_chunk(dev: &mut impl Hid, at: u32, count: usize) -> Result<Vec<u8>> {
+    command(dev, READ_REGISTER, at, count as u32)?;
+    let mut chunk = Vec::with_capacity(count);
+    let mut quiet = 0;
+    while chunk.len() < count {
+        let reply = dev.read(1000)?;
+        match reply.first() {
+            Some(&REPORT_STATUS) => {
+                let take = (count - chunk.len()).min(reply.len() - 1);
+                chunk.extend_from_slice(&reply[1..1 + take]);
+                quiet = 0;
+            }
+            Some(&REPORT_HAB) => {}
+            _ => {
+                quiet += 1;
+                if quiet >= READ_QUIET_LIMIT {
+                    let got = chunk.len();
+                    return Err(Error::Timeout(format!("Memory read at {at:#x} stopped after {got} of {count} bytes")));
                 }
             }
         }
     }
-    Ok(data)
+    Ok(chunk)
 }
 
 /// Writes one 32-bit peripheral register and waits for the completion status.
@@ -172,7 +197,7 @@ pub fn write_checked(dev: &mut impl Hid, address: u32, data: &[u8]) -> Result<()
         }
     }
     if !acknowledged {
-        return Err(Error::Timeout(format!("No upload acknowledgement for {address:#x}")));
+        log::warn!("No upload acknowledgement for {address:#x}; the readback decides");
     }
     let readback = read_memory(dev, address, data.len())?;
     if let Some(at) = readback.iter().zip(data).position(|(got, sent)| got != sent) {
@@ -483,6 +508,41 @@ mod tests {
         assert_eq!(&device.writes[1][8..12], &100u32.to_be_bytes());
         let cut = scripted_owned(&reports(&data[..64]));
         assert!(matches!(read_memory(&mut { cut }, 0x80, READ_CHUNK), Err(Error::Timeout(_))));
+    }
+
+    /// A chunk's reports cut short, then the silence a read gives up on.
+    fn cut_short(data: &[u8], kept: usize) -> Vec<Vec<u8>> {
+        let silence = vec![Vec::new(); READ_QUIET_LIMIT + 1]; // the drain takes one more
+        [reports(data)[..kept].to_vec(), silence].concat()
+    }
+
+    #[test]
+    fn a_memory_read_missing_reports_asks_for_the_chunk_again() {
+        let data: Vec<u8> = (0..=255).cycle().take(READ_CHUNK * 2).collect();
+        let (first, second) = data.split_at(READ_CHUNK);
+        let replies = [reports(first), cut_short(second, 14), reports(second)].concat();
+        let mut device = scripted_owned(&replies);
+        assert_eq!(read_memory(&mut device, 0x80, data.len()).unwrap(), data);
+        assert_eq!(device.writes.len(), 3);
+        assert_eq!(device.writes[1], device.writes[2]);
+    }
+
+    #[test]
+    fn a_memory_read_gives_up_after_its_last_attempt() {
+        let mut silent = scripted(&[]);
+        assert!(matches!(read_memory(&mut silent, 0x80, READ_CHUNK), Err(Error::Timeout(_))));
+        assert_eq!(silent.writes.len(), READ_ATTEMPTS);
+    }
+
+    #[test]
+    fn an_upload_without_its_acknowledgement_is_judged_by_the_readback() {
+        let data: Vec<u8> = (1..=100).collect();
+        let no_acknowledgement = vec![Vec::new(); 5];
+        let mut landed = scripted_owned(&[no_acknowledgement.clone(), reports(&data)].concat());
+        write_checked(&mut landed, UBOOT_BASE, &data).unwrap();
+        let mut corrupted = scripted_owned(&[no_acknowledgement, reports(&[0; 100])].concat());
+        let error = write_checked(&mut corrupted, UBOOT_BASE, &data).unwrap_err();
+        assert!(error.to_string().contains("mismatch"), "{error}");
     }
 
     #[test]

@@ -147,15 +147,24 @@ const ROM_DCD_RECORD: u32 = 0x0090_0A04;
 /// The only ROM version whose record address is known, from its 0x80 word.
 const ROM_VERSION: u32 = 0x11;
 
+/// One word through `read_memory`, which asks again when a reply is lost.
+fn read_word_with_retries(rom: &mut impl sdp::Hid, address: u32) -> Result<u32> {
+    let bytes = sdp::read_memory(rom, address, 4)?;
+    let word: [u8; 4] = bytes.try_into().expect("read_memory returns the length asked for");
+    Ok(u32::from_le_bytes(word))
+}
+
 /// The ROM's DCD record, when this ROM version has one where we look.
 fn dcd_record(rom: &mut impl sdp::Hid) -> Option<(u32, u32)> {
     let mut record = || -> Result<Option<(u32, u32)>> {
-        let version = sdp::read_word(rom, 0x80)?;
+        let version = read_word_with_retries(rom, 0x80)?;
         if version != ROM_VERSION {
-            log::info!("Boot ROM version {version:#x} has no known DCD record; applying the DCD");
+            log::info!("Boot ROM version {version:#x} has no known DCD record");
             return Ok(None);
         }
-        Ok(Some((sdp::read_word(rom, ROM_DCD_RECORD)?, sdp::read_word(rom, ROM_DCD_RECORD + 4)?)))
+        let record_address = read_word_with_retries(rom, ROM_DCD_RECORD)?;
+        let record_len = read_word_with_retries(rom, ROM_DCD_RECORD + 4)?;
+        Ok(Some((record_address, record_len)))
     };
     record().unwrap_or_else(|error| {
         log::warn!("The ROM's DCD record at {ROM_DCD_RECORD:#x} not read: {error}");
@@ -196,8 +205,9 @@ fn legacy_image(payload: &[u8], load: u32, entry: u32) -> Vec<u8> {
 fn official_loader(rom: &mut impl sdp::Hid) -> Result<()> {
     let image = crate::diamond3::assets::OFFICIAL_LOADER;
     let dcd = &image[OFFICIAL_DCD_OFFSET..OFFICIAL_DCD_END];
-    let reused = match dcd_record(rom) {
-        Some(record) if record == (OFFICIAL_DCD_STAGING, dcd.len() as u32) => true,
+    let expected_record = (OFFICIAL_DCD_STAGING, dcd.len() as u32);
+    let mut reused = match dcd_record(rom) {
+        Some(record) if record == expected_record => true,
         Some((at, len)) if at != 0 => {
             return Err(Error::Device(format!(
                 "The boot ROM already took a DCD of {len} bytes at {at:#x} in this power-on and takes \
@@ -209,8 +219,19 @@ fn official_loader(rom: &mut impl sdp::Hid) -> Result<()> {
     if reused {
         log::info!("DCD already applied in this power-on: {} bytes at {OFFICIAL_DCD_STAGING:#x}", dcd.len());
     } else {
-        sdp::dcd_write(rom, OFFICIAL_DCD_STAGING, dcd)?;
-        log::info!("DCD applied: {} bytes at {OFFICIAL_DCD_STAGING:#x}", dcd.len());
+        match sdp::dcd_write(rom, OFFICIAL_DCD_STAGING, dcd) {
+            Ok(()) => log::info!("DCD applied: {} bytes at {OFFICIAL_DCD_STAGING:#x}", dcd.len()),
+            Err(Error::Timeout(message)) => {
+                // The acknowledgement can be lost on its way; the ROM's record outlives it.
+                sdp::drain(rom, 50);
+                if dcd_record(rom) != Some(expected_record) {
+                    return Err(Error::Timeout(message));
+                }
+                log::warn!("{message}, but the ROM recorded it; the readback decides whether DDR works");
+                reused = true;
+            }
+            Err(error) => return Err(error),
+        }
     }
     let loader = &image[..OFFICIAL_UPLOAD_LEN];
     sdp::write_checked(rom, OFFICIAL_IVT_ADDR, loader).map_err(|error| match error {
@@ -255,6 +276,10 @@ mod official_loader_tests {
         transfer: Option<(u16, u32, u32)>,
         commands: Vec<u16>,
         jumped: bool,
+        /// The host never sees DCD_WRITE's answer.
+        dcd_answer_lost: bool,
+        /// DCD_WRITE is dropped before the ROM takes it.
+        dcd_ignored: bool,
     }
 
     impl Rom {
@@ -295,6 +320,7 @@ mod official_loader_tests {
                 self.store(address, &report[1..1 + take as usize]);
                 match (kind, left - take) {
                     (0x0404, 0) => self.answer(&[0x88; 4]),
+                    (0x0A0A, 0) if self.dcd_answer_lost || self.dcd_ignored => {}
                     (0x0A0A, 0) => self.answer(&[0x12, 0x8a, 0x8a, 0x12]),
                     (_, rest) => self.transfer = Some((kind, address + take, rest)),
                 }
@@ -317,6 +343,7 @@ mod official_loader_tests {
                 0x0A0A if self.word(0x80) == ROM_VERSION && self.word(ROM_DCD_RECORD) != 0 => {
                     self.answer(&[0xf0, 0, 0, 0])
                 }
+                0x0A0A if self.dcd_ignored => self.transfer = Some((kind, address, count)),
                 0x0A0A => {
                     self.store(ROM_DCD_RECORD, &address.to_le_bytes());
                     self.store(ROM_DCD_RECORD + 4, &count.to_le_bytes());
@@ -353,6 +380,25 @@ mod official_loader_tests {
         official_loader(&mut rom).unwrap();
         assert!(!rom.commands.contains(&0x0A0A));
         assert!(rom.jumped);
+    }
+
+    #[test]
+    fn a_dcd_whose_answer_is_lost_counts_when_the_rom_recorded_it() {
+        let mut rom = Rom::with_version(ROM_VERSION);
+        rom.dcd_answer_lost = true;
+        official_loader(&mut rom).unwrap();
+        let dcd_writes = rom.commands.iter().filter(|kind| **kind == 0x0A0A).count();
+        assert_eq!(dcd_writes, 1);
+        assert!(rom.jumped);
+    }
+
+    #[test]
+    fn a_dcd_without_an_answer_or_a_record_fails_the_load() {
+        let mut rom = Rom::with_version(ROM_VERSION);
+        rom.dcd_ignored = true;
+        let error = official_loader(&mut rom).unwrap_err();
+        assert!(matches!(error, Error::Timeout(_)), "{error}");
+        assert!(!rom.jumped);
     }
 
     #[test]
