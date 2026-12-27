@@ -206,7 +206,7 @@ fn official_loader(rom: &mut impl sdp::Hid) -> Result<()> {
     let image = crate::diamond3::assets::OFFICIAL_LOADER;
     let dcd = &image[OFFICIAL_DCD_OFFSET..OFFICIAL_DCD_END];
     let expected_record = (OFFICIAL_DCD_STAGING, dcd.len() as u32);
-    let mut reused = match dcd_record(rom) {
+    let already_recorded = match dcd_record(rom) {
         Some(record) if record == expected_record => true,
         Some((at, len)) if at != 0 => {
             return Err(Error::Device(format!(
@@ -216,7 +216,9 @@ fn official_loader(rom: &mut impl sdp::Hid) -> Result<()> {
         }
         _ => false,
     };
-    if reused {
+    // The ROM holds our DCD, but this load saw no success answer for it.
+    let mut dcd_unconfirmed = already_recorded;
+    if already_recorded {
         log::info!("DCD already applied in this power-on: {} bytes at {OFFICIAL_DCD_STAGING:#x}", dcd.len());
     } else {
         match sdp::dcd_write(rom, OFFICIAL_DCD_STAGING, dcd) {
@@ -224,19 +226,20 @@ fn official_loader(rom: &mut impl sdp::Hid) -> Result<()> {
             Err(Error::Timeout(message)) => {
                 // The acknowledgement can be lost on its way; the ROM's record outlives it.
                 sdp::drain(rom, 50);
-                if dcd_record(rom) != Some(expected_record) {
+                let record_after_timeout = dcd_record(rom);
+                if record_after_timeout != Some(expected_record) {
                     return Err(Error::Timeout(message));
                 }
                 log::warn!("{message}, but the ROM recorded it; the readback decides whether DDR works");
-                reused = true;
+                dcd_unconfirmed = true;
             }
             Err(error) => return Err(error),
         }
     }
     let loader = &image[..OFFICIAL_UPLOAD_LEN];
     sdp::write_checked(rom, OFFICIAL_IVT_ADDR, loader).map_err(|error| match error {
-        // An earlier load's DCD may not have set up DDR, and the ROM runs no second one.
-        Error::Device(message) if reused => {
+        // An unconfirmed DCD may not have set up DDR, and the ROM runs no second one.
+        Error::Device(message) if dcd_unconfirmed => {
             Error::Device(format!("{message}; the boot ROM runs one DCD per power-on, so power-cycle the unit"))
         }
         error => error,

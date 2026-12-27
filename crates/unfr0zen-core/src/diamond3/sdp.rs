@@ -465,7 +465,7 @@ mod tests {
     }
 
     #[test]
-    fn uploads_fail_on_a_short_write_a_bad_status_or_no_acknowledgement() {
+    fn uploads_fail_on_a_short_write_a_bad_status_or_a_silent_rom() {
         let mut short = Scripted { accept: 64, ..scripted(&[]) };
         assert!(write_checked(&mut short, UBOOT_BASE, &[1; 2048]).unwrap_err().to_string().contains("Short HID write"));
         assert_eq!(short.writes.len(), 2); // the command, then the one data report
